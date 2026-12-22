@@ -1,0 +1,21 @@
+name: Publish
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+permissions:
+  contents: write
+concurrency: publish
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          test "$(curl -sSL -o /tmp/source.tgz -w '%{http_code}' https://layer2eth.io/source.tgz)" = 200 || exit 0
+          mkdir /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source
+          rsync -a --delete --exclude .git --exclude .github /tmp/source/ ./
+          message="$(cat .message)" && rm .message
+          git add -A && git diff --cached --quiet && exit 0
+          git -c user.name=layer2ethereum -c user.email=323059478+layer2ethereum@users.noreply.github.com commit -qm "$message"
+          git push
