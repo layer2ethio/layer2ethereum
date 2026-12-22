@@ -1,0 +1,172 @@
+diff --git a/runtime/src/bank.rs b/runtime/src/bank.rs
+index 5c30cc9..22f0ff7 100644
+--- a/runtime/src/bank.rs
++++ b/runtime/src/bank.rs
+@@ -259,6 +259,7 @@ mod metrics;
+ pub(crate) mod partitioned_epoch_rewards;
+ mod recent_blockhashes_account;
+ mod sysvar_cache;
++mod watched_dump;
+ pub(crate) mod tests;
+ 
+ pub const SECONDS_PER_YEAR: f64 = 365.25 * 24.0 * 60.0 * 60.0;
+@@ -3313,6 +3314,7 @@ impl Bank {
+             // that rehash() can be called and *not* modify self.accounts_lt_hash.
+             self.finish_accounts_lt_hash_updates();
+             *hash = self.hash_internal_state();
++            self.dump_if_watched(&hash);
+             self.rc
+                 .accounts
+                 .accounts_db
+diff --git a/runtime/src/bank/watched_dump.rs b/runtime/src/bank/watched_dump.rs
+new file mode 100644
+index 0000000..eeb68de
+--- /dev/null
++++ b/runtime/src/bank/watched_dump.rs
+@@ -0,0 +1,146 @@
++//! Writes everything needed to prove one account's contents from the bank hash to a file, for the
++//! slots that write a watched account: old and new version of every account the slot wrote, the
++//! parent's accounts lattice hash and the inputs of both bank hashes.
++//!
++//! Off unless AGAVE_WATCH_ACCOUNTS (comma separated addresses) and AGAVE_WATCH_DIR are set.
++//! AGAVE_WATCH_INTERVAL (default 100) is the least number of slots between two files, so nobody
++//! can fill the disk by writing the watched account in every slot.
++//!
++//! It only reads. Nothing here can change a bank or its hash, and errors are only logged.
++
++use {
++    super::Bank,
++    base64::{Engine, prelude::BASE64_STANDARD as B64},
++    log::*,
++    solana_account::{AccountSharedData, ReadableAccount},
++    solana_pubkey::Pubkey,
++    std::{
++        collections::HashMap,
++        fs,
++        io::{BufWriter, Write},
++        path::PathBuf,
++        str::FromStr,
++        sync::{
++            LazyLock,
++            atomic::{AtomicU64, Ordering},
++        },
++        time::Instant,
++    },
++};
++
++struct Config {
++    accounts: Vec<Pubkey>,
++    dir: PathBuf,
++    interval: u64,
++}
++
++static CONFIG: LazyLock<Option<Config>> = LazyLock::new(|| {
++    let accounts = std::env::var("AGAVE_WATCH_ACCOUNTS").ok()?;
++    let dir = PathBuf::from(std::env::var("AGAVE_WATCH_DIR").ok()?);
++    let accounts: Vec<_> = accounts.split(',').filter_map(|x| Pubkey::from_str(x.trim()).ok()).collect();
++    if accounts.is_empty() || fs::create_dir_all(&dir).is_err() {
++        error!("watched dump: no valid account, or the directory cannot be created. Disabled");
++        return None;
++    }
++    let interval = std::env::var("AGAVE_WATCH_INTERVAL").ok().and_then(|x| x.parse().ok()).unwrap_or(100);
++    info!("watched dump: {accounts:?} into {}", dir.display());
++    Some(Config { accounts, dir, interval })
++});
++static LAST: AtomicU64 = AtomicU64::new(0);
++
++type Row = (Pubkey, AccountSharedData);
++
++fn same(a: &AccountSharedData, b: &AccountSharedData) -> bool {
++    a.lamports() == b.lamports() && a.executable() == b.executable() && a.owner() == b.owner() && a.data() == b.data()
++}
++
++impl Bank {
++    /// Called once per bank, right after its hash was computed and before anything is flushed.
++    pub(super) fn dump_if_watched(&self, hash: &solana_hash::Hash) {
++        let Some(config) = CONFIG.as_ref() else { return };
++        let slot = self.slot();
++        let written = config
++            .accounts
++            .iter()
++            .any(|k| self.get_account_modified_slot(k).is_some_and(|(_, s)| s == slot));
++        if !written {
++            return;
++        }
++        let last = LAST.load(Ordering::Relaxed);
++        if last != 0 && slot > last && slot < last.saturating_add(config.interval) {
++            return;
++        }
++        let Some(parent) = self.parent() else {
++            warn!("watched dump: slot {slot} has no parent bank in memory");
++            return;
++        };
++        LAST.store(slot, Ordering::Relaxed);
++        let start = Instant::now();
++        // a map, because the write cache may hand out more than one version per key
++        let now: HashMap<Pubkey, AccountSharedData> = self
++            .rc
++            .accounts
++            .accounts_db
++            .get_pubkey_account_for_slot(slot, self.bank_id())
++            .into_iter()
++            .collect();
++        let (mut new, mut old): (Vec<Row>, Vec<Row>) = (vec![], vec![]);
++        for (key, account) in now {
++            let before = parent.get_account(&key).filter(|a| a.lamports() > 0);
++            let after = Some(account).filter(|a| a.lamports() > 0);
++            if let (Some(a), Some(b)) = (&before, &after) && same(a, b) {
++                continue;
++            }
++            old.extend(before.map(|a| (key, a)));
++            new.extend(after.map(|a| (key, a)));
++        }
++        let lattice: Vec<u8> = parent
++            .accounts_lt_hash
++            .lock()
++            .unwrap()
++            .0
++            .0
++            .iter()
++            .flat_map(|x| x.to_le_bytes())
++            .collect();
++        let head = format!(
++            r#"{{"slot":{slot},"parentSlot":{},"hash":"{}","parentHash":"{}","grandparentHash":"{}","parent":{{"sigs":{},"blockhash":"{}","lt":"{}"}},"bank":{{"sigs":{},"blockhash":"{}"}}"#,
++            self.parent_slot(),
++            B64.encode(hash.as_ref()),
++            B64.encode(self.parent_hash().as_ref()),
++            B64.encode(parent.parent_hash().as_ref()),
++            parent.signature_count(),
++            B64.encode(parent.last_blockhash().as_ref()),
++            B64.encode(lattice),
++            self.signature_count(),
++            B64.encode(self.last_blockhash().as_ref()),
++        );
++        let collected = start.elapsed();
++        let path = config.dir.join(format!("{slot}-{hash}.json"));
++        let spawned = std::thread::Builder::new().name("solWatchDump".into()).spawn(move || {
++            let temporary = path.with_extension("tmp");
++            let write = || -> std::io::Result<()> {
++                let mut f = BufWriter::with_capacity(1 << 20, fs::File::create(&temporary)?);
++                f.write_all(head.as_bytes())?;
++                for (name, rows) in [("written", &new), ("replaced", &old)] {
++                    write!(f, r#","{name}":["#)?;
++                    for (i, (k, a)) in rows.iter().enumerate() {
++                        let comma = if i == 0 { "" } else { "," };
++                        write!(f, r#"{comma}["{}","{}","{}",{},"{}"]"#, B64.encode(k), B64.encode(a.owner()), a.lamports(), u8::from(a.executable()), B64.encode(a.data()))?;
++                    }
++                    f.write_all(b"]")?;
++                }
++                f.write_all(b"}")?;
++                f.into_inner()?.sync_all()?;
++                fs::rename(&temporary, &path)
++            };
++            match write() {
++                Ok(()) => info!("watched dump: slot {slot}, {} new and {} old accounts, collected in {collected:?}", new.len(), old.len()),
++                Err(e) => error!("watched dump: slot {slot}: {e}"),
++            }
++        });
++        if let Err(e) = spawned {
++            error!("watched dump: slot {slot}: {e}");
++        }
++    }
++}

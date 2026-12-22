@@ -1,0 +1,14 @@
+[package]
+name = "ethl2-judge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+
+[dependencies]
+pinocchio = { version = "0.12", features = ["cpi"] }
+solana-address = { version = "2", features = ["decode"] }
+solana-define-syscall = "5.4"

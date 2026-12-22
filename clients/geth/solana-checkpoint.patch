@@ -1,0 +1,552 @@
+diff --git a/cmd/geth/config.go b/cmd/geth/config.go
+index b2b772c..c483978 100644
+--- a/cmd/geth/config.go
++++ b/cmd/geth/config.go
+@@ -35,6 +35,7 @@ import (
+ 	"github.com/ethereum/go-ethereum/beacon/blsync"
+ 	"github.com/ethereum/go-ethereum/cmd/utils"
+ 	"github.com/ethereum/go-ethereum/common"
++	"github.com/ethereum/go-ethereum/core"
+ 	"github.com/ethereum/go-ethereum/crypto"
+ 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+ 	"github.com/ethereum/go-ethereum/eth/catalyst"
+@@ -226,6 +227,12 @@ func constructDevModeBanner(ctx *cli.Context, cfg gethConfig) string {
+ 
+ // makeFullNode loads geth configuration and creates the Ethereum backend.
+ func makeFullNode(ctx *cli.Context) *node.Node {
++	stack, _ := makeFullNodeWithChain(ctx)
++	return stack
++}
++
++// makeFullNodeWithChain also returns the node's own chain, for checks before the node starts.
++func makeFullNodeWithChain(ctx *cli.Context) (*node.Node, *core.BlockChain) {
+ 	stack, cfg := makeConfigNode(ctx)
+ 
+ 	// The initialization of the KZG library can take up to 2 seconds
+@@ -331,7 +338,7 @@ func makeFullNode(ctx *cli.Context) *node.Node {
+ 			utils.Fatalf("failed to register catalyst service: %v", err)
+ 		}
+ 	}
+-	return stack
++	return stack, eth.BlockChain()
+ }
+ 
+ // dumpConfig is the dumpconfig command.
+diff --git a/cmd/geth/consolecmd.go b/cmd/geth/consolecmd.go
+index bf38c86..bb6c050 100644
+--- a/cmd/geth/consolecmd.go
++++ b/cmd/geth/consolecmd.go
+@@ -33,7 +33,7 @@ var (
+ 		Action: localConsole,
+ 		Name:   "console",
+ 		Usage:  "Start an interactive JavaScript environment",
+-		Flags:  slices.Concat(nodeFlags, rpcFlags, consoleFlags),
++		Flags:  slices.Concat(nodeFlags, solanaFlags, rpcFlags, consoleFlags),
+ 		Description: `
+ The Geth console is an interactive shell for the JavaScript runtime environment
+ which exposes a node admin interface as well as the Ðapp JavaScript API.
+@@ -70,8 +70,14 @@ JavaScript API. See https://geth.ethereum.org/docs/interacting-with-geth/javascr
+ func localConsole(ctx *cli.Context) error {
+ 	// Create and start the node based on the CLI flags
+ 	prepare(ctx)
+-	stack := makeFullNode(ctx)
++	stack, chain := makeFullNodeWithChain(ctx)
++	watch, err := solanaCheckpoint(ctx, chain)
++	if err != nil {
++		stack.Close()
++		return err
++	}
+ 	startNode(ctx, stack, true)
++	watch(stack.Close)
+ 	defer stack.Close()
+ 
+ 	// Attach to the newly started node and create the JavaScript console.
+diff --git a/cmd/geth/main.go b/cmd/geth/main.go
+index 2ff731a..46846ba 100644
+--- a/cmd/geth/main.go
++++ b/cmd/geth/main.go
+@@ -243,6 +243,7 @@ func init() {
+ 
+ 	app.Flags = slices.Concat(
+ 		nodeFlags,
++		solanaFlags,
+ 		rpcFlags,
+ 		consoleFlags,
+ 		debug.Flags,
+@@ -298,10 +299,16 @@ func geth(ctx *cli.Context) error {
+ 	}
+ 
+ 	prepare(ctx)
+-	stack := makeFullNode(ctx)
++	stack, chain := makeFullNodeWithChain(ctx)
+ 	defer stack.Close()
+ 
++	// Nothing is served before the state root was compared with Solana's.
++	watch, err := solanaCheckpoint(ctx, chain)
++	if err != nil {
++		return err
++	}
+ 	startNode(ctx, stack, false)
++	watch(stack.Close)
+ 	stack.Wait()
+ 	return nil
+ }
+diff --git a/cmd/geth/solana.go b/cmd/geth/solana.go
+new file mode 100644
+index 0000000..0ab3d11
+--- /dev/null
++++ b/cmd/geth/solana.go
+@@ -0,0 +1,318 @@
++// Copyright 2014 The go-ethereum Authors
++// This file is part of go-ethereum.
++//
++// go-ethereum is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// go-ethereum is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License
++// along with go-ethereum. If not, see <http://www.gnu.org/licenses/>.
++
++package main
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net/http"
++	"os"
++	"sort"
++	"strings"
++	"time"
++
++	"github.com/ethereum/go-ethereum/common"
++	"github.com/ethereum/go-ethereum/core/types"
++	"github.com/ethereum/go-ethereum/internal/flags"
++	"github.com/ethereum/go-ethereum/log"
++	"github.com/urfave/cli/v2"
++)
++
++// Checks this node against the finalized Ethereum state roots that a program on Solana holds. The
++// program only stores a root after verifying the sync committee's signatures itself.
++//
++//   - A block this node has, whose hash or state root differs from Solana's: geth does not start.
++//   - Solana unreachable, no such program, or endpoints that contradict each other: geth does not
++//     start either, because the check that was asked for could not be made.
++//   - This node is behind all stored blocks (first sync): it starts, and is checked as soon as it
++//     gets there. While it runs, the check is repeated and a mismatch shuts it down.
++
++var (
++	solanaProgramFlag = &cli.StringFlag{
++		Name:     "solana.program",
++		Usage:    "Solana program whose finalized Ethereum state roots this node must agree with before it starts",
++		Category: flags.EthCategory,
++	}
++	solanaRPCFlag = &cli.StringFlag{
++		Name:     "solana.rpc",
++		Usage:    "Comma separated Solana RPC endpoints for --solana.program. All that answer must agree",
++		Value:    "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com",
++		Category: flags.EthCategory,
++	}
++	solanaFlags = []cli.Flag{solanaProgramFlag, solanaRPCFlag}
++)
++
++const (
++	solanaStateLen  = 10008 // account layout: programs/judge/src/state.rs
++	solanaCountAt   = 160
++	solanaRingAt    = 1304
++	solanaRingEntry = 136
++	solanaRingLen   = 64
++	solanaInterval  = time.Minute
++)
++
++var errSolanaMismatch = errors.New("this node disagrees with the Ethereum state root held on Solana")
++
++type solanaRoot struct {
++	number      uint64
++	root, block common.Hash
++}
++
++type headerSource interface {
++	GetHeaderByNumber(number uint64) *types.Header
++}
++
++type solanaGuard struct {
++	program   string
++	owner     []byte
++	account   string
++	endpoints []string
++	client    *http.Client
++}
++
++func newSolanaGuard(program, rpcs string) (*solanaGuard, error) {
++	id, err := base58Decode(program)
++	if err != nil || len(id) != 32 {
++		return nil, fmt.Errorf("--%s is not a Solana address", solanaProgramFlag.Name)
++	}
++	g := &solanaGuard{program: program, owner: id, account: base58Encode(programAddress(id, []byte("state"))), client: &http.Client{Timeout: 20 * time.Second}}
++	for _, u := range strings.Split(rpcs, ",") {
++		if u = strings.TrimSpace(u); u != "" {
++			g.endpoints = append(g.endpoints, u)
++		}
++	}
++	if len(g.endpoints) == 0 {
++		return nil, fmt.Errorf("--%s is empty", solanaRPCFlag.Name)
++	}
++	return g, nil
++}
++
++// check compares every stored root this node has a block for. It returns the newest block compared,
++// zero if the node has none of them yet.
++func (g *solanaGuard) check(ctx context.Context, chain headerSource) (uint64, error) {
++	roots, err := g.roots(ctx)
++	if err != nil {
++		return 0, err
++	}
++	var newest uint64
++	for _, r := range roots {
++		h := chain.GetHeaderByNumber(r.number)
++		if h == nil {
++			continue
++		}
++		if h.Root != r.root || h.Hash() != r.block {
++			return r.number, fmt.Errorf("%w: block %d, node state root %x hash %x, Solana state root %x hash %x", errSolanaMismatch, r.number, h.Root, h.Hash(), r.root, r.block)
++		}
++		newest = max(newest, r.number)
++	}
++	return newest, nil
++}
++
++// roots reads the program's state from every endpoint and merges the answers.
++func (g *solanaGuard) roots(ctx context.Context) ([]solanaRoot, error) {
++	merged := make(map[uint64]solanaRoot)
++	answers, last := 0, error(nil)
++	for _, u := range g.endpoints {
++		rs, err := g.read(ctx, u)
++		if err != nil {
++			last = err
++			continue
++		}
++		answers++
++		for _, r := range rs {
++			if old, ok := merged[r.number]; ok && old != r {
++				return nil, fmt.Errorf("Solana endpoints contradict each other about Ethereum block %d", r.number)
++			}
++			merged[r.number] = r
++		}
++	}
++	if answers == 0 {
++		return nil, fmt.Errorf("cannot read the state root from Solana: %w", last)
++	}
++	if len(merged) == 0 {
++		return nil, errors.New("the Solana program holds no finalized Ethereum block yet")
++	}
++	out := make([]solanaRoot, 0, len(merged))
++	for _, r := range merged {
++		out = append(out, r)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].number < out[j].number })
++	return out, nil
++}
++
++func (g *solanaGuard) read(ctx context.Context, url string) ([]solanaRoot, error) {
++	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":["%s",{"encoding":"base64","commitment":"finalized"}]}`, g.account)
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
++	if err != nil {
++		return nil, errors.New("invalid endpoint address")
++	}
++	req.Header.Set("Content-Type", "application/json")
++	res, err := g.client.Do(req)
++	if err != nil {
++		return nil, errors.New("endpoint does not answer")
++	}
++	defer res.Body.Close()
++	var j struct {
++		Result *struct {
++			Value *struct {
++				Owner string   `json:"owner"`
++				Data  []string `json:"data"`
++			} `json:"value"`
++		} `json:"result"`
++	}
++	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&j); err != nil || j.Result == nil {
++		return nil, fmt.Errorf("endpoint gave no usable answer (http %d)", res.StatusCode)
++	}
++	if j.Result.Value == nil {
++		return nil, fmt.Errorf("program %s has no state account", g.program)
++	}
++	owner, err := base58Decode(j.Result.Value.Owner)
++	if err != nil || !bytes.Equal(owner, g.owner) || len(j.Result.Value.Data) == 0 {
++		return nil, errors.New("the state account belongs to another program")
++	}
++	d, err := base64.StdEncoding.DecodeString(j.Result.Value.Data[0])
++	if err != nil || len(d) != solanaStateLen {
++		return nil, errors.New("the state account has an unknown layout")
++	}
++	n := min(binary.LittleEndian.Uint64(d[solanaCountAt:]), solanaRingLen)
++	out := make([]solanaRoot, 0, n)
++	for i := uint64(0); i < n; i++ {
++		e := d[solanaRingAt+solanaRingEntry*i:]
++		out = append(out, solanaRoot{number: binary.LittleEndian.Uint64(e[8:]), root: common.BytesToHash(e[16:48]), block: common.BytesToHash(e[48:80])})
++	}
++	return out, nil
++}
++
++// solanaCheckpoint runs the check before the node starts and returns the function that keeps
++// checking afterwards. Without --solana.program it does nothing.
++func solanaCheckpoint(ctx *cli.Context, chain headerSource) (func(stop func() error), error) {
++	if !ctx.IsSet(solanaProgramFlag.Name) {
++		return func(func() error) {}, nil
++	}
++	g, err := newSolanaGuard(ctx.String(solanaProgramFlag.Name), ctx.String(solanaRPCFlag.Name))
++	if err != nil {
++		return nil, err
++	}
++	n, err := g.check(ctx.Context, chain)
++	if err != nil {
++		return nil, err
++	}
++	if n > 0 {
++		log.Info("State root matches the one held on Solana", "block", n, "program", g.program)
++	} else {
++		log.Warn("Node is behind every Ethereum block held on Solana, NOT verified yet", "program", g.program)
++	}
++	return func(stop func() error) { go g.watch(ctx.Context, chain, n, solanaInterval, stop) }, nil
++}
++
++func (g *solanaGuard) watch(ctx context.Context, chain headerSource, seen uint64, every time.Duration, stop func() error) {
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(every):
++		}
++		n, err := g.check(ctx, chain)
++		switch {
++		case errors.Is(err, errSolanaMismatch):
++			log.Error("Shutting down", "err", err)
++			stop()
++			solanaExit(1)
++			return
++		case err != nil:
++			log.Warn("Could not repeat the check against Solana", "err", err)
++		case n > seen:
++			log.Info("State root matches the one held on Solana", "block", n)
++			seen = n
++		}
++	}
++}
++
++var solanaExit = os.Exit
++
++// programAddress is Solana's find_program_address for one seed.
++func programAddress(program, seed []byte) []byte {
++	for bump := 255; bump >= 0; bump-- {
++		h := sha256.New()
++		h.Write(seed)
++		h.Write([]byte{byte(bump)})
++		h.Write(program)
++		h.Write([]byte("ProgramDerivedAddress"))
++		if k := h.Sum(nil); !onEd25519(k) {
++			return k
++		}
++	}
++	return nil
++}
++
++// onEd25519 reports whether k decompresses to a curve point: x^2 = (y^2-1)/(d*y^2+1) has a root.
++func onEd25519(k []byte) bool {
++	p := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
++	d := new(big.Int).ModInverse(big.NewInt(121666), p)
++	d.Mul(d, big.NewInt(-121665)).Mod(d, p)
++	le := make([]byte, 32)
++	for i := range le {
++		le[i] = k[31-i]
++	}
++	le[0] &= 0x7f
++	y2 := new(big.Int).SetBytes(le)
++	y2.Mul(y2, y2).Mod(y2, p)
++	v := new(big.Int).Mul(d, y2)
++	v.Add(v, big.NewInt(1)).ModInverse(v, p)
++	x2 := new(big.Int).Sub(y2, big.NewInt(1))
++	x2.Mul(x2, v).Mod(x2, p)
++	return big.Jacobi(x2, p) >= 0
++}
++
++const base58Chars = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
++
++func base58Decode(s string) ([]byte, error) {
++	n := new(big.Int)
++	for _, c := range s {
++		i := strings.IndexRune(base58Chars, c)
++		if i < 0 {
++			return nil, errors.New("invalid base58")
++		}
++		n.Mul(n, big.NewInt(58)).Add(n, big.NewInt(int64(i)))
++	}
++	zeros := len(s) - len(strings.TrimLeft(s, "1"))
++	return append(make([]byte, zeros), n.Bytes()...), nil
++}
++
++func base58Encode(b []byte) string {
++	var out []byte
++	n, m, base := new(big.Int).SetBytes(b), new(big.Int), big.NewInt(58)
++	for n.Sign() > 0 {
++		n.DivMod(n, base, m)
++		out = append(out, base58Chars[m.Int64()])
++	}
++	for i := 0; i < len(b) && b[i] == 0; i++ {
++		out = append(out, '1')
++	}
++	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
++		out[i], out[j] = out[j], out[i]
++	}
++	return string(out)
++}
+diff --git a/cmd/geth/solana_test.go b/cmd/geth/solana_test.go
+new file mode 100644
+index 0000000..e1ffde1
+--- /dev/null
++++ b/cmd/geth/solana_test.go
+@@ -0,0 +1,129 @@
++// Copyright 2014 The go-ethereum Authors
++// This file is part of go-ethereum.
++//
++// go-ethereum is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// go-ethereum is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++// GNU General Public License for more details.
++//
++// You should have received a copy of the GNU General Public License
++// along with go-ethereum. If not, see <http://www.gnu.org/licenses/>.
++
++package main
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"fmt"
++	"math/big"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/ethereum/go-ethereum/common"
++	"github.com/ethereum/go-ethereum/core/types"
++)
++
++const testProgram = "23mFEW4bbYTdwskqSzD36bJnvQgWEPcwJ5qy7ejKCDQi"
++
++type testChain map[uint64]*types.Header
++
++func (c testChain) GetHeaderByNumber(n uint64) *types.Header { return c[n] }
++
++func testHeader(n int64) *types.Header {
++	return &types.Header{Number: big.NewInt(n), Root: common.BigToHash(big.NewInt(n + 1000)), Difficulty: new(big.Int)}
++}
++
++func stateOf(hs ...*types.Header) []byte {
++	d := make([]byte, solanaStateLen)
++	binary.LittleEndian.PutUint64(d[solanaCountAt:], uint64(len(hs)))
++	for i, h := range hs {
++		e := d[solanaRingAt+solanaRingEntry*i:]
++		binary.LittleEndian.PutUint64(e[8:], h.Number.Uint64())
++		copy(e[16:], h.Root[:])
++		copy(e[48:], h.Hash().Bytes())
++	}
++	return d
++}
++
++func serve(t *testing.T, owner string, data []byte) string {
++	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		if data == nil {
++			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":null}}`)
++			return
++		}
++		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":{"owner":"%s","data":["%s","base64"]}}}`, owner, base64.StdEncoding.EncodeToString(data))
++	}))
++	t.Cleanup(s.Close)
++	return s.URL
++}
++
++func TestSolanaGuard(t *testing.T) {
++	a, b, c := testHeader(10), testHeader(20), testHeader(30)
++	forged := testHeader(20)
++	forged.Root = common.Hash{1}
++	good := serve(t, testProgram, stateOf(a, b, c))
++	dead := "http://127.0.0.1:1"
++	for _, tt := range []struct {
++		name, rpc string
++		chain     testChain
++		block     uint64
++		err       string
++	}{
++		{"match", good, testChain{10: a, 20: b}, 20, ""},
++		{"one endpoint down", dead + "," + good, testChain{10: a, 20: b, 30: c}, 30, ""},
++		{"not synced yet", good, testChain{5: testHeader(5)}, 0, ""},
++		{"mismatch", good, testChain{10: a, 20: forged}, 20, "disagrees"},
++		{"mismatch in an older block", good, testChain{20: forged, 30: c}, 20, "disagrees"},
++		{"unreachable", dead, testChain{10: a}, 0, "cannot read"},
++		{"no state account", serve(t, testProgram, nil), testChain{10: a}, 0, "has no state account"},
++		{"no block yet", serve(t, testProgram, stateOf()), testChain{10: a}, 0, "no finalized"},
++		{"foreign owner", serve(t, "11111111111111111111111111111111", stateOf(a)), testChain{10: a}, 0, "another program"},
++		{"unknown layout", serve(t, testProgram, []byte{1, 2, 3}), testChain{10: a}, 0, "unknown layout"},
++		{"contradicting endpoints", good + "," + serve(t, testProgram, stateOf(forged)), testChain{10: a}, 0, "contradict"},
++	} {
++		g, err := newSolanaGuard(testProgram, tt.rpc)
++		if err != nil {
++			t.Fatal(err)
++		}
++		n, err := g.check(context.Background(), tt.chain)
++		if (err == nil) != (tt.err == "") || (err != nil && !strings.Contains(err.Error(), tt.err)) || (err == nil && n != tt.block) {
++			t.Errorf("%s: block %d, err %v", tt.name, n, err)
++		}
++	}
++	if _, err := newSolanaGuard("0xnope", good); err == nil {
++		t.Error("accepted a bad program address")
++	}
++}
++
++func TestSolanaWatchStopsOnMismatch(t *testing.T) {
++	forged := testHeader(20)
++	forged.Extra = []byte("other block, same root")
++	g, _ := newSolanaGuard(testProgram, serve(t, testProgram, stateOf(testHeader(20))))
++	code, stopped := -1, false
++	solanaExit = func(c int) { code = c }
++	g.watch(context.Background(), testChain{20: forged}, 0, time.Millisecond, func() error { stopped = true; return nil })
++	if code != 1 || !stopped {
++		t.Errorf("exit code %d, stopped %v", code, stopped)
++	}
++}
++
++func TestSolanaProgramAddress(t *testing.T) {
++	id, _ := base58Decode(testProgram)
++	if got := base58Encode(programAddress(id, []byte("state"))); got != "2E22PtwjyRdzTk211xDwFWZ55LYbupF7HL2Zwt7FUKit" {
++		t.Errorf("state address %s", got)
++	}
++	k, _ := hex.DecodeString("5866666666666666666666666666666666666666666666666666666666666666")
++	if !onEd25519(k) {
++		t.Error("base point not on curve")
++	}
++}

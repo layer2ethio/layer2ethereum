@@ -1,0 +1,17 @@
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = []
+solc = "0.8.30"
+evm_version = "prague"
+optimizer = true
+optimizer_runs = 2000
+via_ir = false
+gas_limit = "18446744073709551615"
+memory_limit = 2147483648
+fs_permissions = [{ access = "read", path = "../fixtures" }]
+
+[lint]
+lint_on_build = false

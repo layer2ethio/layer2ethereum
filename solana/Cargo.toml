@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["programs/judge", "programs/fees"]
+
+[profile.release]
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+opt-level = 3

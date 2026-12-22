@@ -1,0 +1,14 @@
+[package]
+name = "bankproof"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+# Compression functions only. On the host they are plain Rust, in the guest they are precompiles.
+ziskos = { git = "https://github.com/0xPolygonHermez/zisk", tag = "v1.5.0-alpha" }
+
+[dev-dependencies]
+blake3 = "1"
+sha2 = "0.10"
+sha3 = "0.10"
